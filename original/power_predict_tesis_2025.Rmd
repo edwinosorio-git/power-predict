@@ -1,0 +1,402 @@
+---
+title: "Power Predict"
+author: "EDWIN OSORIO"
+date: "2025-04-18"
+output:
+  pdf_document:
+    toc: true
+  html_document:
+    toc: true
+    toc_float: true
+    theme: united
+    highlight: tango
+  word_document:
+    toc: true
+---
+#  1. Carga de librerias
+
+```{r echo=TRUE, message=FALSE, warning=FALSE}
+# --------------------------
+library(tidyverse)    # Manipulacion y visualizacion de datos
+library(caret)        # Machine Learning (ML)
+library(randomForest) # Modelo Random Forest
+library(e1071)        # Modelo SVM
+library(xgboost)      # Modelo XGBoost
+library(corrplot)     # Visualizacion de correlaciones
+library(ROSE)         # Balanceo de clases (opcional)
+library(ggplot2)      # Graficos avanzados
+```
+
+#  2. Carga de datos
+
+```{r warning=FALSE}
+# --------------------------
+
+# --------------------------
+# Establecer ruta de los archivos
+ruta <- "../data"  # carpeta con los CSV de Kaggle
+
+# Leer los datasets
+overview <- read_csv(file.path(ruta, "Overview.csv"))    
+# Datos generales del transformador
+current_voltage <- read_csv(file.path(ruta, "CurrentVoltage.csv")) 
+# Mediciones de corriente y voltaje
+
+# Convertir timestamps a formato datetime
+overview$DeviceTimeStamp <- as.POSIXct(overview$DeviceTimeStamp)
+current_voltage$DeviceTimeStamp <- as.POSIXct(current_voltage$DeviceTimeStamp)
+
+# Unir los datasets por timestamp (relacion 1:1)
+transformer <- inner_join(overview, current_voltage, by = "DeviceTimeStamp")
+
+# Ver estructura de los datos
+glimpse(transformer)
+
+
+```
+
+
+#  3. Analisis exploratorio
+
+
+```{r warning=FALSE}
+
+# Resumen estadistico
+summary(transformer)
+
+
+# Distribucion de la variable objetivo (MOG_A)
+table(transformer$MOG_A)  # Ver desbalance de clases
+
+
+# Histograma de OTI (Temperatura del Aceite)
+ggplot(transformer, aes(x = OTI)) +
+  geom_histogram(bins = 30, fill = "skyblue", color = "black") +
+  ggtitle("Distribucion de OTI (Temperatura del Aceite)")
+#**Analisis**
+#La temperatura del aceite (OTI) muestra una distribucion bimodal con picos
+#alrededor de 30°C y 34°C
+
+#Existen valores atipicos cercanos a 250°C que podrian indicar
+#situaciones anomalas
+
+#La mayoria de las mediciones se concentran entre 20°C y 40°C, que probablemente
+#representan el rango normal de operacion 
+
+
+
+
+
+# Grafico de serie temporal de OTI
+ggplot(transformer, aes(x = DeviceTimeStamp, y = OTI)) +
+  geom_line(color = "blue") +
+  ggtitle("Evolucion de OTI en el Tiempo")
+#**Tendencia identificada:**  
+#Clara estacionalidad con fluctuaciones periodicas asociadas a cambios 
+#ambientales.
+
+#Los picos coinciden con meses de verano (jul-ene), mostrando la sensibilidad
+#del transformador a condiciones externas. 
+
+#Los abruptos incrementos puntuales (ej. oct-2019) merecen analisis especifico 
+#para descartar fallas incipientes.
+
+
+
+
+# Distribucion de MOG_A (variable objetivo)
+ggplot(transformer, aes(x = MOG_A)) +
+  geom_bar(fill = "orange", color = "black") +
+  ggtitle("Distribucion de MOG_A (Fallas)")
+#**Hallazgo clave:**  
+#**Desbalance significativo (9:1) entre clases. Las fallas representan solo 
+#~10% de los datos, lo que justifica el uso de ROSE para balanceo.**
+
+#**Esta proporcion es tipica en mantenimiento predictivo, 
+#donde las fallas son eventos raros pero criticos.**
+
+
+## Matriz de Correlacion
+
+# Seleccionar solo variables numericas
+numeric_data <- transformer %>% select(-DeviceTimeStamp, -MOG_A)
+
+# Calcular matriz de correlacion
+cor_matrix <- cor(numeric_data, use = "complete.obs")
+
+#Version mas avanzada con ggplot2
+library(reshape2)  # Para melt()
+
+# Convertir matriz a formato largo
+melted_cormat <- melt(cor_matrix)
+
+# Crear heatmap con ggplot
+ggplot(melted_cormat, aes(x = Var1, y = Var2, fill = value)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white", 
+                       midpoint = 0, limit = c(-1,1), space = "Lab",
+                       name="Correlacion") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1)) +
+  coord_fixed() +
+  geom_text(aes(label = round(value, 2)), color = "black", size = 3) +
+  labs(title = "Mapa de Calor de Correlacion entre Variables",
+       x = "", y = "")
+
+# Visualizar con corrplot
+corrplot(cor_matrix, method = "circle", type = "lower", tl.col = "black")
+
+#**Relaciones destacadas:**  
+ #*Fuertes dependencias:*  
+   #- Voltajes entre fases (VL1-VL3: r > 0.65)  
+   #- Corrientes (IL1-IL3: r > 0.91)  
+ #*Correlaciones inversas:*  
+   #- Temperatura vs corriente (OTI-IL1: r = -0.4)  
+   #- Temperatura aceite vs ambiente (OTI-ATI: r = -0.34)  
+
+
+
+## DISTRIBUCIONES UNIVARIADAS
+## --------------------------------------------
+
+# Funcion para crear histogramas + densidad de todas las variables numericas
+plot_distributions <- function(data, variables) {
+  plots <- list()
+  for (var in variables) {
+    plots[[var]] <- ggplot(data, aes_string(x = var)) +
+      geom_histogram(aes(y = ..density..), bins = 30, fill = "skyblue",
+                     alpha = 0.7) +
+      geom_density(color = "darkblue", linewidth = 1) +
+      geom_vline(aes(xintercept = mean(get(var), na.rm = TRUE)), 
+                 color = "red", linetype = "dashed", linewidth = 1) +
+      labs(title = paste("Distribucion de", var),
+           x = var, y = "Densidad") +
+      theme_minimal()
+  }
+  return(plots)
+}
+
+# Aplicar a variables numericas clave
+numeric_vars <- c("OTI", "WTI", "ATI", "OLI", "VL1", "IL1", "VL12", "INUT")
+dist_plots <- plot_distributions(transformer, numeric_vars)
+
+# Mostrar los primeros 4 graficos
+gridExtra::grid.arrange(grobs = dist_plots[1:4], ncol = 2)
+
+#**Patrones identificados:**  
+ #| Variable | Distribucion | Caracteristica |  
+ #|----------|--------------|----------------|  
+ #| **WTI**  | Exponencial  | Concentracion en bajos valores |  
+ #| **OLI**  | Uniforme     | Rango consistente (40-100%) |  
+ #| **ATI**  | Normal       | Media 28C,  5C |  
+
+
+
+## --------------------------------------------
+## --------------------------------------------
+## RELACIONES BIVARIADAS
+## --------------------------------------------
+
+# Scatter plots matriciales
+pairs(transformer %>% select(OTI, WTI, ATI, OLI, IL1), 
+      col = ifelse(transformer$MOG_A == 1, "red", "blue"), 
+      pch = 19, cex = 0.6,
+      main = "Relacion entre Variables Clave (Rojo = MOG_A=1)")
+
+# Scatter plot con tendencia
+ggplot(transformer, aes(x = IL1, y = OTI, color = factor(MOG_A))) +
+  geom_point(alpha = 0.5) +
+  geom_smooth(method = "lm", se = FALSE) +
+  scale_color_manual(values = c("blue", "red")) +
+  labs(title = "Relacion entre Corriente (IL1) y Temperatura (OTI)",
+       color = "MOG_A") +
+  theme_minimal()
+
+## DETECCIoN DE OUTLIERS
+## --------------------------------------------
+
+# Grafico de violin + puntos
+ggplot(transformer, aes(x = factor(MOG_A), y = OTI)) +
+  geom_violin(trim = FALSE, fill = "lightblue") +
+  geom_boxplot(width = 0.1, fill = "white") +
+  geom_jitter(width = 0.1, alpha = 0.2) +
+  labs(title = "Distribucion de OTI con deteccion de outliers",
+       x = "MOG_A", y = "OTI") +
+  theme_minimal()
+
+# QQ-Plot para normalidad
+ggplot(transformer, aes(sample = OTI)) +
+  stat_qq() + 
+  stat_qq_line(color = "red") +
+  labs(title = "QQ-Plot para OTI (Normalidad)") +
+  theme_minimal()
+
+
+```
+
+#  4. Limpieza de datos
+
+```{r}
+
+# Identificar variables con varianza cercana a cero
+nzv <- nearZeroVar(transformer, names = TRUE)
+print(nzv)  # Ver si hay variables problematicas
+
+# Eliminar columnas innecesarias
+transformer_clean <- transformer %>%
+  select(-DeviceTimeStamp)  # Eliminar timestamp (no es una feature predictiva)
+
+```
+
+#  5. Balanceo de clases
+
+```{r}
+
+# Ver balance actual
+table(transformer_clean$MOG_A)
+
+# Aplicar sobremuestreo con ROSE (Random Over-Sampling Examples)
+transformer_balanced <- ROSE(MOG_A ~ ., data = transformer_clean,
+                             seed = 123)$data
+
+# Ver nuevo balance
+table(transformer_balanced$MOG_A)
+
+```
+
+#  6. Division en train/test
+
+```{r}
+
+set.seed(123)  # Para reproducibilidad
+
+# Separar features (X) y target (y)
+X <- transformer_clean %>% select(-MOG_A)
+y <- as.factor(transformer_clean$MOG_A)
+
+# Crear indices de entrenamiento (80%) y prueba (20%)
+train_index <- createDataPartition(y, p = 0.8, list = FALSE)
+
+# Dividir los datos
+X_train <- X[train_index, ]
+X_test <- X[-train_index, ]
+y_train <- y[train_index]
+y_test <- y[-train_index]
+
+```
+
+
+#  7. Normalizacion (escalado 0-1)
+
+```{r}
+
+preProc <- preProcess(X_train, method = "range")  # Escala entre 0 y 1
+
+# Aplicar transformacion
+X_train_norm <- predict(preProc, X_train)
+X_test_norm <- predict(preProc, X_test)
+
+
+```
+
+#  8. Entrenamiento de modelos
+
+
+```{r}
+
+# Modelo 1: Random Forest
+modelo_rf <- randomForest(X_train_norm, y_train, ntree = 500, importance = TRUE)
+pred_rf <- predict(modelo_rf, X_test_norm)
+
+# Matriz de confusion
+confusionMatrix(pred_rf, y_test, positive = "1")  # Evaluar desempeño
+
+
+# Modelo 2: SVM
+modelo_svm <- svm(X_train_norm, y_train, kernel = "radial", probability = TRUE)
+pred_svm <- predict(modelo_svm, X_test_norm)
+
+# Matriz de confusion
+confusionMatrix(pred_svm, y_test, positive = "1")
+
+
+# Modelo 3: XGBoost
+# Convertir etiquetas a numericas (0 y 1)
+y_train_num <- as.numeric(y_train) - 1
+y_test_num <- as.numeric(y_test) - 1
+
+# Crear matrices para XGBoost
+dtrain <- xgb.DMatrix(data = as.matrix(X_train_norm), label = y_train_num)
+dtest <- xgb.DMatrix(data = as.matrix(X_test_norm), label = y_test_num)
+
+# Parametros del modelo
+params <- list(
+  objective = "binary:logistic",
+  eval_metric = "logloss",
+  max_depth = 6,
+  eta = 0.1
+)
+
+# Entrenar modelo
+modelo_xgb <- xgb.train(params, dtrain, nrounds = 100, verbose = 0)
+
+# Predicciones
+pred_xgb_prob <- predict(modelo_xgb, dtest)
+pred_xgb_class <- ifelse(pred_xgb_prob > 0.5, 1, 0)
+
+# Matriz de confusion
+confusionMatrix(as.factor(pred_xgb_class), as.factor(y_test_num), positive = "1")
+
+```
+
+#  9. Comparacion de modelos
+
+
+```{r warning=FALSE}
+
+# Extraer metricas de cada modelo
+resultados <- tibble(
+  Modelo = c("Random Forest", "SVM", "XGBoost"),
+  Accuracy = c(
+    confusionMatrix(pred_rf, y_test)$overall["Accuracy"],
+    confusionMatrix(pred_svm, y_test)$overall["Accuracy"],
+    confusionMatrix(as.factor(pred_xgb_class),
+                    as.factor(y_test_num))$overall["Accuracy"]
+  ),
+  Sensitivity = c(
+    confusionMatrix(pred_rf, y_test, positive = "1")$byClass["Sensitivity"],
+    confusionMatrix(pred_svm, y_test, positive = "1")$byClass["Sensitivity"],
+    confusionMatrix(as.factor(pred_xgb_class), as.factor(y_test_num),
+                    positive = "1")$byClass["Sensitivity"]
+  ),
+  Specificity = c(
+    confusionMatrix(pred_rf, y_test, positive = "1")$byClass["Specificity"],
+    confusionMatrix(pred_svm, y_test, positive = "1")$byClass["Specificity"],
+    confusionMatrix(as.factor(pred_xgb_class), as.factor(y_test_num),
+                    positive = "1")$byClass["Specificity"]
+  )
+)
+
+# Mostrar resultados
+print(resultados)
+
+# Grafico de barras comparando Accuracy
+ggplot(resultados, aes(x = Modelo, y = Accuracy, fill = Modelo)) +
+  geom_bar(stat = "identity") +
+  ggtitle("Comparacion de Accuracy entre Modelos") +
+  theme_minimal()
+
+```
+
+
+
+```{r echo=TRUE}
+
+tinytex::is_tinytex()
+
+```
+```{r}
+tinytex::tlmgr_update()
+
+```
+

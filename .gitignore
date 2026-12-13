@@ -1,0 +1,6 @@
+# Datos de Kaggle: se descargan, no se publican
+data/*.csv
+
+__pycache__/
+.ipynb_checkpoints/
+.venv/
